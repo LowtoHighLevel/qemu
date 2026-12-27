@@ -1,0 +1,3 @@
+config LTHL_MACHINE
+    bool
+    select LTHL
