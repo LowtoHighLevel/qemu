@@ -545,6 +545,130 @@ static void lthl_translate_imm(
         db->is_jmp = DISAS_LTHL_PC_WRITE;
     }
 }
+
+static bool lthl_translate_memory(
+    uint32_t insn,
+    bool is_write
+)
+{
+    unsigned mode = (insn >> 24) & 3;
+    unsigned addr_reg = (insn >> 16) & 0xff;
+
+    unsigned data_reg;
+
+    TCGv_i32 addr;
+    TCGv_i32 data;
+
+    MemOp memop;
+
+    /*
+     * Decode data register.
+     */
+    if (is_write) {
+        data_reg = (insn >> 8) & 0xff;
+    } else {
+        data_reg = insn & 0xff;
+    }
+
+    /*
+     * Validate register indices.
+     */
+    if (addr_reg >= LTHL_REG_COUNT ||
+        data_reg >= LTHL_REG_COUNT) {
+        return false;
+    }
+
+    /*
+     * Determine transfer size.
+     */
+    switch (mode) {
+    case 0b00:
+        memop = MO_LEUL;
+        break;
+
+    case 0b01:
+        memop = MO_LEUW;
+        break;
+
+    case 0b10:
+        memop = MO_UB;
+        break;
+
+    default:
+        return false;
+    }
+
+    /*
+     * Fetch memory address.
+     */
+    addr = lthl_tcg_get_reg(addr_reg);
+
+    if (is_write) {
+        /*
+         * MEMWRITE
+         */
+        data = lthl_tcg_get_reg(data_reg);
+
+        tcg_gen_qemu_st_i32(
+            data,
+            addr,
+            0,
+            memop
+        );
+    } else {
+        /*
+         * MEMREAD:
+         * Preserve destination bits outside the transfer width.
+         */
+        TCGv_i32 loaded = tcg_temp_new_i32();
+
+        tcg_gen_qemu_ld_i32(
+            loaded,
+            addr,
+            0,
+            memop
+            );
+
+        if (mode == 0b00) {
+            /*
+             * 32-bit read replaces the entire register.
+             */
+            lthl_tcg_set_reg(data_reg, loaded);
+        } else {
+            TCGv_i32 old_value = lthl_tcg_get_reg(data_reg);
+            TCGv_i32 preserved = tcg_temp_new_i32();
+            TCGv_i32 result = tcg_temp_new_i32();
+
+            if (mode == 0b01) {
+                /*
+                 * 16-bit read:
+                 * Preserve bits 31:16.
+                 */
+                tcg_gen_andi_i32(
+                    preserved,
+                    old_value,
+                    0xFFFF0000u
+                    );
+            } else {
+                /*
+                 * 8-bit read:
+                 * Preserve bits 31:8.
+                 */
+                tcg_gen_andi_i32(
+                    preserved,
+                    old_value,
+                    0xFFFFFF00u
+                    );
+            }
+
+            tcg_gen_or_i32(result, preserved, loaded);
+
+            lthl_tcg_set_reg(data_reg, result);
+        }
+    }
+    return true;
+}
+
 /*
  * Translate one LTHL instruction.
  */
@@ -577,6 +701,17 @@ static void lthl_tr_translate_insn(
         break;
     case 0b001:
         lthl_translate_imm(db, insn);
+        break;
+    case 0b010:
+        if (!lthl_translate_memory(insn, false)) {
+            goto illegal_instruction;
+        }
+        break;
+
+    case 0b011:
+        if (!lthl_translate_memory(insn, true)) {
+            goto illegal_instruction;
+        }
         break;
 
     default:
