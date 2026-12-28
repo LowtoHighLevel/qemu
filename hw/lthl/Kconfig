@@ -1,3 +1,4 @@
 config LTHL_MACHINE
     bool
     select LTHL
+    select SERIAL_MM

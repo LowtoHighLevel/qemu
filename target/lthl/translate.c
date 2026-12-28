@@ -119,6 +119,110 @@ static void lthl_tr_insn_start(
     tcg_gen_insn_start(db->pc_next, 0, 0);
 }
 
+static bool lthl_tcg_jump_condition(
+    unsigned condition,
+    TCGv_i32 result
+)
+{
+    uint32_t mask;
+
+    switch (condition) {
+    case 0:
+        tcg_gen_movi_i32(result, 1);
+        return true;
+
+    case 1:
+        mask = LTHL_FLAG_ZERO;
+        break;
+
+    case 2:
+        mask = LTHL_FLAG_CARRY;
+        break;
+
+    case 3:
+        mask = LTHL_FLAG_OVERFLOW;
+        break;
+
+    case 4:
+        mask = LTHL_FLAG_NEGATIVE;
+        break;
+
+    default:
+        return false;
+    }
+
+    TCGv_i32 flags = tcg_temp_new_i32();
+
+    tcg_gen_ld_i32(
+        flags,
+        tcg_env,
+        offsetof(CPULTHLState, flags)
+    );
+
+    tcg_gen_andi_i32(result, flags, mask);
+
+    return true;
+}
+
+
+/*
+ * Update arithmetic flags while preserving
+ * all non-arithmetic processor flags.
+ */
+static void lthl_tcg_update_arith_flags(
+    TCGv_i32 new_flags
+)
+{
+    TCGv_i32 old_flags = tcg_temp_new_i32();
+    TCGv_i32 preserved = tcg_temp_new_i32();
+    TCGv_i32 arithmetic = tcg_temp_new_i32();
+    TCGv_i32 combined = tcg_temp_new_i32();
+
+    /*
+     * Load current FLAGS.
+     */
+    tcg_gen_ld_i32(
+        old_flags,
+        tcg_env,
+        offsetof(CPULTHLState, flags)
+    );
+
+    /*
+     * Preserve everything except bits 0-3.
+     */
+    tcg_gen_andi_i32(
+        preserved,
+        old_flags,
+        ~LTHL_FLAGS_ARITH_MASK
+    );
+
+    /*
+     * Keep only the new arithmetic flags.
+     */
+    tcg_gen_andi_i32(
+        arithmetic,
+        new_flags,
+        LTHL_FLAGS_ARITH_MASK
+    );
+
+    /*
+     * Combine preserved and updated flags.
+     */
+    tcg_gen_or_i32(
+        combined,
+        preserved,
+        arithmetic
+    );
+
+    /*
+     * Store updated FLAGS.
+     */
+    tcg_gen_st_i32(
+        combined,
+        tcg_env,
+        offsetof(CPULTHLState, flags)
+    );
+}
 
 static void lthl_translate_add(
     unsigned areg,
@@ -227,15 +331,11 @@ static void lthl_translate_add(
     tcg_gen_or_i32(flags, carry, zero);
     tcg_gen_or_i32(flags, flags, overflow);
     tcg_gen_or_i32(flags, flags, negative);
-
     /*
-     * Store the flags.
+     * Update arithmetic flags.
+     * Preserve extension-defined flags.
      */
-    tcg_gen_st_i32(
-        flags,
-        tcg_env,
-        offsetof(CPULTHLState, flags)
-    );
+    lthl_tcg_update_arith_flags(flags);
 
     /*
      * Store the arithmetic result.
@@ -307,13 +407,10 @@ static void lthl_translate_logic(
     tcg_gen_or_i32(flags, zero, negative);
 
     /*
-     * Update architectural flags.
+     * Update arithmetic flags.
+     * Preserve extension-defined flags.
      */
-    tcg_gen_st_i32(
-        flags,
-        tcg_env,
-        offsetof(CPULTHLState, flags)
-    );
+    lthl_tcg_update_arith_flags(flags);
 
     /*
      * Write result to destination register.
@@ -427,13 +524,10 @@ static void lthl_translate_rotate(
     tcg_gen_or_i32(flags, flags, negative);
 
     /*
-     * Store flags.
+     * Update arithmetic flags.
+     * Preserve extension-defined flags.
      */
-    tcg_gen_st_i32(
-        flags,
-        tcg_env,
-        offsetof(CPULTHLState, flags)
-    );
+    lthl_tcg_update_arith_flags(flags);
 
     /*
      * Store result.
@@ -669,6 +763,277 @@ static bool lthl_translate_memory(
     return true;
 }
 
+static bool lthl_translate_jmprel(
+    DisasContextBase *db,
+    uint32_t insn,
+    uint32_t pc
+)
+{
+    unsigned condition = (insn >> 24) & 0x1f;
+    int32_t offset = (int16_t)(insn & 0xffff);
+
+    uint32_t target = pc + (uint32_t)(offset);
+    uint32_t next_pc = pc + 4;
+
+    TCGv_i32 cond = tcg_temp_new_i32();
+    TCGv_i32 new_pc = tcg_temp_new_i32();
+
+    if (!lthl_tcg_jump_condition(condition, cond)) {
+        return false;
+    }
+
+    /*
+     * Default: continue to next instruction.
+     */
+    tcg_gen_movi_i32(new_pc, next_pc);
+
+    /*
+     * If condition is true, select jump target.
+     */
+    TCGv_i32 jump_pc = tcg_constant_i32(target);
+
+    tcg_gen_movcond_i32(
+        TCG_COND_NE,
+        new_pc,
+        cond,
+        tcg_constant_i32(0),
+        jump_pc,
+        new_pc
+    );
+
+    tcg_gen_mov_i32(
+        cpu_regs[LTHL_REG_PC],
+        new_pc
+    );
+
+    db->is_jmp = DISAS_LTHL_PC_WRITE;
+
+    return true;
+}
+
+static bool lthl_translate_jmpreg(
+    DisasContextBase *db,
+    uint32_t insn,
+    uint32_t pc
+)
+{
+    unsigned condition = (insn >> 24) & 0x1f;
+    unsigned addrreg = (insn >> 16) & 0xff;
+
+    if (addrreg >= LTHL_REG_COUNT) {
+        return false;
+    }
+
+    TCGv_i32 cond = tcg_temp_new_i32();
+    TCGv_i32 target = lthl_tcg_get_reg(addrreg);
+    TCGv_i32 new_pc = tcg_temp_new_i32();
+
+    if (!lthl_tcg_jump_condition(condition, cond)) {
+        return false;
+    }
+
+    tcg_gen_movi_i32(new_pc, pc + 4);
+
+    tcg_gen_movcond_i32(
+        TCG_COND_NE,
+        new_pc,
+        cond,
+        tcg_constant_i32(0),
+        target,
+        new_pc
+    );
+
+    tcg_gen_mov_i32(
+        cpu_regs[LTHL_REG_PC],
+        new_pc
+    );
+
+    db->is_jmp = DISAS_LTHL_PC_WRITE;
+
+    return true;
+}
+
+static void lthl_translate_mtsr_flags(
+    TCGv_i32 value
+    )
+{
+    TCGv_i32 invalid = tcg_temp_new_i32();
+    
+    TCGLabel *valid = gen_new_label();
+    
+    /*
+     * Check whether any reserved bits are set.
+     */
+    tcg_gen_andi_i32(
+        invalid,
+        value,
+        ~LTHL_STATUS_WRITABLE_MASK
+    );
+
+    /*
+     * Continue if all reserved bits are zero.
+     */
+    tcg_gen_brcondi_i32(
+        TCG_COND_EQ,
+        invalid,
+        0,
+        valid
+    );
+
+    /*
+     * Invalid FLAGS write.
+     */
+    gen_helper_lthl_illegal_instruction(tcg_env);
+
+    /*
+     * The illegal-instruction helper must not return.
+     */
+    gen_set_label(valid);
+
+    /*
+     * Write FLAGS.
+     */
+    tcg_gen_st_i32(
+        value,
+        tcg_env,
+        offsetof(CPULTHLState, flags)
+    );
+}
+/*
+ * EXT1
+ *
+ * Encoding:
+ *
+ * 110 CMD PAYLOAD
+ *
+ * type: 3 bits
+ * cmd: 5 bits
+ * payload: 24 bits
+ */
+static bool lthl_translate_ext1(
+    uint32_t insn
+)
+{
+    unsigned cmd = (insn >> 24) & 0x1f;
+
+    unsigned srid = (insn >> 16) & 0xff;
+    unsigned reserved = (insn >> 8) & 0xff;
+    unsigned reg = insn & 0xff;
+
+    TCGv_i32 value;
+
+    /*
+     * Validate general-purpose register.
+     */
+    if (reg >= LTHL_REG_COUNT) {
+        return false;
+    }
+
+    switch (cmd) {
+    case LTHL_EXT_GET_SUPPORTED:
+        /*
+         * GET_SUPPORTED
+         *
+         * 110 00000 IGNORE(16) OUTREG(8)
+         *
+         * The middle 16 bits are ignored.
+         */
+        lthl_tcg_set_reg(
+            reg,
+            tcg_constant_i32(LTHL_EXTENSION_STATUS)
+        );
+
+        return true;
+
+    case LTHL_EXT_MFSR:
+        /*
+         * MFSR
+         *
+         * 110 00001 SRID(8) 00000000 OUTREG(8)
+         */
+        if (reserved != 0) {
+            return false;
+        }
+
+        switch (srid) {
+        case LTHL_SR_FLAGS:
+            value = tcg_temp_new_i32();
+
+            tcg_gen_ld_i32(
+                value,
+                tcg_env,
+                offsetof(CPULTHLState, flags)
+            );
+
+            lthl_tcg_set_reg(reg, value);
+            return true;
+
+        case LTHL_SR_EXTENSIONS:
+            lthl_tcg_set_reg(
+                reg,
+                tcg_constant_i32(LTHL_EXTENSION_STATUS)
+            );
+
+            return true;
+
+        case LTHL_SR_ARCHID:
+            /*
+             * Provisional architecture identifier.
+             * Replace with the finalized ARCHID value.
+             */
+            lthl_tcg_set_reg(
+                reg,
+                tcg_constant_i32(2)
+            );
+
+            return true;
+
+        default:
+            return false;
+        }
+
+    case LTHL_EXT_MTSR:
+        /*
+         * MTSR
+         *
+         * 110 00010 SRID(8) 00000000 INREG(8)
+         */
+        if (reserved != 0) {
+            return false;
+        }
+
+        switch (srid) {
+        case LTHL_SR_FLAGS:
+            /*
+             * Store the source register into FLAGS.
+             *
+             * Reject writes to reserved bits.
+             */
+            value = lthl_tcg_get_reg(reg);
+            lthl_translate_mtsr_flags(value);
+            return true;
+
+            /*
+             * Runtime validation is added below.
+             */
+            break;
+
+        default:
+            /*
+             * ARCHID and EXTENSIONS are read-only.
+             */
+            return false;
+        }
+
+        return false;
+
+    default:
+        return false;
+    }
+}
+
+
+
 /*
  * Translate one LTHL instruction.
  */
@@ -710,6 +1075,22 @@ static void lthl_tr_translate_insn(
 
     case 0b011:
         if (!lthl_translate_memory(insn, true)) {
+            goto illegal_instruction;
+        }
+        break;
+    case 0b100:
+        if (!lthl_translate_jmprel(db, insn, pc)) {
+            goto illegal_instruction;
+        }
+        break;
+        
+    case 0b101:
+        if (!lthl_translate_jmpreg(db, insn, pc)) {
+            goto illegal_instruction;
+        }
+        break;
+    case 0b110:
+        if (!lthl_translate_ext1(insn)) {
             goto illegal_instruction;
         }
         break;

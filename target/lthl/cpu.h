@@ -20,6 +20,30 @@
 #define LTHL_FLAG_OVERFLOW (1u << 2)
 #define LTHL_FLAG_NEGATIVE (1u << 3)
 
+#define LTHL_FLAGS_ARITH_MASK 0x0000000Fu
+/*
+ * EXT1 instruction commands.
+ */
+#define LTHL_EXT_GET_SUPPORTED 0x00
+#define LTHL_EXT_MFSR          0x01
+#define LTHL_EXT_MTSR          0x02
+
+/*
+ * Supported ISA extensions.
+ */
+#define LTHL_EXTENSION_STATUS (1u << 0)
+
+/*
+ * Special-purpose register identifiers.
+ */
+#define LTHL_SR_FLAGS       0x00
+#define LTHL_SR_ARCHID      0x01
+#define LTHL_SR_EXTENSIONS  0x02
+
+/*
+ * Writable flags supported by EXT_STATUS.
+ */
+#define LTHL_STATUS_WRITABLE_MASK 0x0000000Fu
 
 /*
  * Architectural CPU state
