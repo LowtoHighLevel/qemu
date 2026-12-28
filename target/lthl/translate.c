@@ -120,6 +120,56 @@ static void lthl_tr_insn_start(
 }
 
 
+/*
+ * R-Type
+ * Encoding:
+ *
+ * 000 NEGB CARRYIN aluop areg breg outreg
+ *
+ * tyoe: 3 bits
+ * negb: 1 bit
+ * carryin: 1 bit
+ * aluop: 3 bits
+ * areg: 8 bits
+ * breg: 8 bits
+ * outreg: 8 bits
+ */
+static bool lthl_translate_rtype(
+    DisasContextBase *db,
+    uint32_t insn
+)
+{
+    unsigned negb = (insn >> 28) & 1;
+    unsigned carryin = (insn >> 27) & 1;
+    unsigned aluop = (insn >> 24) & 7;
+
+    unsigned areg = (insn >> 16) & 0xff;
+    unsigned breg = (insn >> 8) & 0xff;
+    unsigned outreg = insn & 0xff;
+
+    /*
+     * Validate register indices.
+     */
+    if (areg >= LTHL_REG_COUNT ||
+        breg >= LTHL_REG_COUNT ||
+        outreg >= LTHL_REG_COUNT) {
+        return false;
+    }
+
+    switch (aluop) {
+
+    default:
+        return false;
+    }
+    /*
+     * Writing r31 changes control flow.
+     */
+    if (outreg == LTHL_REG_PC) {
+        db->is_jmp = DISAS_LTHL_PC_WRITE;
+    }
+
+    return true;
+}
 
 /*
  * IMM_TYPE
@@ -171,6 +221,11 @@ static void lthl_tr_translate_insn(
     db->pc_next = (uint32_t)(pc + 4);
 
     switch (type) {
+    case 0b000:
+        if (!lthl_translate_rtype(db, insn)) {
+            goto illegal_instruction;
+        }
+        break;
     case 0b001:
         lthl_translate_imm(db, insn);
         break;
