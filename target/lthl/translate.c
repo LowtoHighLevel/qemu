@@ -321,6 +321,125 @@ static void lthl_translate_logic(
     lthl_tcg_set_reg(outreg, result);
 }
 
+static void lthl_translate_rotate(
+    unsigned areg,
+    unsigned outreg,
+    unsigned aluop
+)
+{
+    TCGv_i32 a = lthl_tcg_get_reg(areg);
+
+    TCGv_i32 old_flags = tcg_temp_new_i32();
+    TCGv_i32 old_carry = tcg_temp_new_i32();
+
+    TCGv_i32 result = tcg_temp_new_i32();
+    TCGv_i32 carry = tcg_temp_new_i32();
+    TCGv_i32 zero = tcg_temp_new_i32();
+    TCGv_i32 negative = tcg_temp_new_i32();
+    TCGv_i32 overflow = tcg_temp_new_i32();
+    TCGv_i32 flags = tcg_temp_new_i32();
+
+    /*
+     * Read old flags and extract Carry.
+     */
+    tcg_gen_ld_i32(
+        old_flags,
+        tcg_env,
+        offsetof(CPULTHLState, flags)
+    );
+
+    tcg_gen_andi_i32(
+        old_carry,
+        old_flags,
+        LTHL_FLAG_CARRY
+    );
+
+    /*
+     * Rotate through Carry.
+     */
+    switch (aluop) {
+    case 0b100:
+        /*
+         * ROR:
+         * Carry out = old bit 0.
+         * Old Carry enters bit 31.
+         */
+        tcg_gen_andi_i32(carry, a, 1);
+
+        tcg_gen_shri_i32(result, a, 1);
+
+        tcg_gen_shli_i32(old_carry, old_carry, 31);
+
+        tcg_gen_or_i32(result, result, old_carry);
+        break;
+
+    case 0b101:
+        /*
+         * ROL:
+         * Carry out = old bit 31.
+         * Old Carry enters bit 0.
+         */
+        tcg_gen_shri_i32(carry, a, 31);
+
+        tcg_gen_shli_i32(result, a, 1);
+
+        tcg_gen_or_i32(result, result, old_carry);
+        break;
+
+    default:
+        g_assert_not_reached();
+    }
+
+    /*
+     * Zero = result == 0.
+     */
+    tcg_gen_setcondi_i32(
+        TCG_COND_EQ,
+        zero,
+        result,
+        0
+    );
+
+    /*
+     * Negative = result bit 31.
+     */
+    tcg_gen_shri_i32(negative, result, 31);
+
+    /*
+     * Provisional overflow:
+     * V = result[31] XOR new Carry.
+     */
+    tcg_gen_xor_i32(overflow, negative, carry);
+
+    /*
+     * Assemble flags:
+     * C = bit 0
+     * Z = bit 1
+     * V = bit 2
+     * N = bit 3
+     */
+    tcg_gen_shli_i32(zero, zero, 1);
+    tcg_gen_shli_i32(overflow, overflow, 2);
+    tcg_gen_shli_i32(negative, negative, 3);
+
+    tcg_gen_or_i32(flags, carry, zero);
+    tcg_gen_or_i32(flags, flags, overflow);
+    tcg_gen_or_i32(flags, flags, negative);
+
+    /*
+     * Store flags.
+     */
+    tcg_gen_st_i32(
+        flags,
+        tcg_env,
+        offsetof(CPULTHLState, flags)
+    );
+
+    /*
+     * Store result.
+     */
+    lthl_tcg_set_reg(outreg, result);
+}
 
 /*
  * R-Type
@@ -379,6 +498,15 @@ static bool lthl_translate_rtype(
             aluop
             );
         break;
+    case 0b100:
+    case 0b101:
+        lthl_translate_rotate(
+            areg,
+            outreg,
+            aluop
+            );
+        break;
+
     default:
         return false;
     }
