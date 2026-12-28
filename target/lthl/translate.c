@@ -631,7 +631,7 @@ static void lthl_translate_imm(
 )
 {
     unsigned reg = (insn >> 24) & 0x1f;
-    uint32_t imm = insn & 0x00ffffff;
+    int32_t imm = (int32_t)(insn << 8) >> 8;
 
     lthl_tcg_set_reg(reg, tcg_constant_i32(imm));
 
