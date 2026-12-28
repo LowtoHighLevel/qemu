@@ -63,14 +63,14 @@ void lthl_translate_init(void)
 /*
  * Read an architectural register.
  */
-/*static TCGv_i32 lthl_tcg_get_reg(unsigned reg)
+static TCGv_i32 lthl_tcg_get_reg(unsigned reg)
 {
     if (reg == LTHL_REG_ZERO) {
         return tcg_constant_i32(0);
     }
 
     return cpu_regs[reg];
-    }*/
+}
 
 /*
  * Write an architectural register.
@@ -120,6 +120,129 @@ static void lthl_tr_insn_start(
 }
 
 
+static void lthl_translate_add(
+    unsigned areg,
+    unsigned breg,
+    unsigned outreg,
+    bool negb,
+    bool carryin
+)
+{
+    TCGv_i32 a = lthl_tcg_get_reg(areg);
+    TCGv_i32 b = lthl_tcg_get_reg(breg);
+
+    TCGv_i32 b_effective = tcg_temp_new_i32();
+    TCGv_i32 result = tcg_temp_new_i32();
+
+    TCGv_i64 a64 = tcg_temp_new_i64();
+    TCGv_i64 b64 = tcg_temp_new_i64();
+    TCGv_i64 sum64 = tcg_temp_new_i64();
+    TCGv_i64 carry64 = tcg_temp_new_i64();
+
+    TCGv_i32 carry = tcg_temp_new_i32();
+    TCGv_i32 zero = tcg_temp_new_i32();
+    TCGv_i32 negative = tcg_temp_new_i32();
+    TCGv_i32 overflow = tcg_temp_new_i32();
+
+    TCGv_i32 temp1 = tcg_temp_new_i32();
+    TCGv_i32 temp2 = tcg_temp_new_i32();
+    TCGv_i32 flags = tcg_temp_new_i32();
+
+    /*
+     * Apply NEGB.
+     */
+    if (negb) {
+        tcg_gen_not_i32(b_effective, b);
+    } else {
+        tcg_gen_mov_i32(b_effective, b);
+    }
+
+    /*
+     * Zero-extend operands to 64 bits so
+     * we can preserve the carry-out.
+     */
+    tcg_gen_extu_i32_i64(a64, a);
+    tcg_gen_extu_i32_i64(b64, b_effective);
+
+    /*
+     * Perform the full addition.
+     */
+    tcg_gen_add_i64(sum64, a64, b64);
+
+    if (carryin) {
+        tcg_gen_addi_i64(sum64, sum64, 1);
+    }
+
+    /*
+     * Extract the 32-bit result.
+     */
+    tcg_gen_extrl_i64_i32(result, sum64);
+
+    /*
+     * Carry = bit 32 of the full sum.
+     */
+    tcg_gen_shri_i64(carry64, sum64, 32);
+    tcg_gen_extrl_i64_i32(carry, carry64);
+
+    /*
+     * Zero = result == 0.
+     */
+    tcg_gen_setcondi_i32(
+        TCG_COND_EQ,
+        zero,
+        result,
+        0
+    );
+
+    /*
+     * Negative = result bit 31.
+     */
+    tcg_gen_shri_i32(negative, result, 31);
+
+    /*
+     * Signed overflow:
+     *
+     * V = (~(A ^ B') & (A ^ R)) >> 31
+     */
+    tcg_gen_xor_i32(temp1, a, b_effective);
+    tcg_gen_not_i32(temp1, temp1);
+
+    tcg_gen_xor_i32(temp2, a, result);
+
+    tcg_gen_and_i32(overflow, temp1, temp2);
+    tcg_gen_shri_i32(overflow, overflow, 31);
+
+    /*
+     * Assemble the flags register.
+     *
+     * C = bit 0
+     * Z = bit 1
+     * V = bit 2
+     * N = bit 3
+     */
+    tcg_gen_shli_i32(zero, zero, 1);
+    tcg_gen_shli_i32(overflow, overflow, 2);
+    tcg_gen_shli_i32(negative, negative, 3);
+
+    tcg_gen_or_i32(flags, carry, zero);
+    tcg_gen_or_i32(flags, flags, overflow);
+    tcg_gen_or_i32(flags, flags, negative);
+
+    /*
+     * Store the flags.
+     */
+    tcg_gen_st_i32(
+        flags,
+        tcg_env,
+        offsetof(CPULTHLState, flags)
+    );
+
+    /*
+     * Store the arithmetic result.
+     */
+    lthl_tcg_set_reg(outreg, result);
+}
+
 /*
  * R-Type
  * Encoding:
@@ -157,6 +280,15 @@ static bool lthl_translate_rtype(
     }
 
     switch (aluop) {
+    case 0b000:
+        lthl_translate_add(
+            areg,
+            breg,
+            outreg,
+            negb,
+            carryin
+            );
+        break;
 
     default:
         return false;
