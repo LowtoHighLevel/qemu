@@ -2,7 +2,7 @@
 TEST_FILE=$1
 
 
-./build/qemu-system-lthl \
+qemu-system-lthl \
     -M lthl \
     -m 16M \
     -nographic \

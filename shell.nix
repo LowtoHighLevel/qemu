@@ -34,9 +34,13 @@ pkgs.mkShell {
   ];
 
   shellHook = ''
+    export LTHL_QEMU_ROOT=/home/cborek/git/lthl/qemu
+    export LTHL_QEMU_BUILD="$LTHL_QEMU_ROOT/build"
+    export PATH="$LTHL_QEMU_BUILD:$PATH"
     echo "LTHLv2 QEMU development environment"
     echo "GCC: $(gcc --version | head -n 1)"
     echo "Meson: $(meson --version)"
     echo "Ninja: $(ninja --version)"
   '';
+
 }
