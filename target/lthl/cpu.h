@@ -20,10 +20,11 @@
 #define LTHL_FLAG_OVERFLOW (1u << 2)
 #define LTHL_FLAG_NEGATIVE (1u << 3)
 
+
 /*
  * Architectural CPU state
  */
-typedef struct CPULTHLState {
+typedef struct CPUArchState {
     uint32_t regs[LTHL_REG_COUNT];
 
     uint32_t flags;

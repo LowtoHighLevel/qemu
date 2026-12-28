@@ -1,18 +1,18 @@
 /*
  * LTHLv2 machine implementation
  */
-
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "qemu/units.h"
-#include "qapi/error.h"
 
-#include "system/address-spaces.h"
 #include "hw/core/boards.h"
 #include "hw/core/cpu.h"
+#include "qapi/error.h"
+#include "qom/object.h"
+#include "system/address-spaces.h"
 #include "system/memory.h"
 #include "system/physmem.h"
-
-#include "qom/object.h"
+#include "system/reset.h"
 
 #define TYPE_LTHL_MACHINE MACHINE_TYPE_NAME("lthl")
 #define TYPE_LTHL_CPU "lthl-cpu"
@@ -21,29 +21,36 @@ typedef struct LTHLMachineState {
     MachineState parent_obj;
 
     MemoryRegion ram;
+    MemoryRegion reset_rom;
 } LTHLMachineState;
 
 OBJECT_DECLARE_SIMPLE_TYPE(LTHLMachineState, LTHL_MACHINE)
 
+
+static void lthl_machine_cpu_reset(void *opaque)
+{
+    CPUState *cpu = opaque;
+
+    cpu_reset(cpu);
+}
 /*
  * Initialize the LTHL virtual machine.
  */
 static void lthl_machine_init(MachineState *machine)
 {
     LTHLMachineState *s = LTHL_MACHINE(machine);
-    Object *cpu;
+    CPUState *cpu;
 
     /*
      * Allocate RAM at physical address zero.
      */
     memory_region_init_ram(
         &s->ram,
-        OBJECT(machine),
+        NULL,
         "lthl.ram",
         machine->ram_size,
         &error_fatal
-    );
-
+   );
     memory_region_add_subregion(
         get_system_memory(),
         0,
@@ -51,26 +58,33 @@ static void lthl_machine_init(MachineState *machine)
     );
 
     /*
-     * Create the LTHL CPU.
+     * Reset-vector ROM at the top of the
+     * 32-bit physical address space.
      */
-    cpu = object_new(TYPE_LTHL_CPU);
+    memory_region_init_rom(
+        &s->reset_rom,
+        NULL,
+        "lthl.reset-rom",
+        4,
+        &error_fatal
+        );
 
-    object_property_add_child(
-        OBJECT(machine),
-        "cpu",
-        cpu
-    );
+    memory_region_add_subregion(
+        get_system_memory(),
+        0xFFFFFFFC,
+        &s->reset_rom
+        );
 
-    object_unref(cpu);
+    uint8_t *reset_data =
+    memory_region_get_ram_ptr(&s->reset_rom);
+
+    stl_le_p(reset_data, 0x1000);
 
     /*
-     * Realize the CPU.
+     * Create the LTHL CPU,
      */
-    qdev_realize(
-        DEVICE(cpu),
-        NULL,
-        &error_fatal
-    );
+    cpu = cpu_create(machine->cpu_type);
+    qemu_register_reset(lthl_machine_cpu_reset, cpu);
 }
 
 /*

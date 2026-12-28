@@ -2,23 +2,28 @@
 #include "qemu/osdep.h"
 #include "qemu/module.h"
 #include "qemu/qemu-print.h"
+#include "qemu/bswap.h"
 
 #include "cpu.h"
-#include "qapi/error.h"
+
 #include "accel/tcg/cpu-ops.h"
-#include "hw/core/sysemu-cpu-ops.h"
-#include "hw/core/cpu.h"
-#include "hw/core/resettable.h"
-#include "qom/object.h"
+#include "exec/cpu-common.h"
 #include "exec/cputlb.h"
 #include "exec/page-protection.h"
 #include "exec/target_page.h"
 #include "exec/translation-block.h"
-
+#include "hw/core/cpu.h"
+#include "hw/core/loader.h"
+#include "hw/core/resettable.h"
+#include "hw/core/sysemu-cpu-ops.h"
+#include "qapi/error.h"
+#include "qom/object.h"
+#include "system/address-spaces.h"
+#include "system/memory.h"
 
 static bool lthl_cpu_has_work(const CPUState *cs)
 {
-    return true;
+    return false;
 }
 
 static const struct SysemuCPUOps lthl_sysemu_ops = {
@@ -33,14 +38,33 @@ static void lthl_cpu_realizefn(
     CPUState *cs = CPU(dev);
     LTHLCPUClass *lcc = LTHL_CPU_GET_CLASS(dev);
 
-   
-    qemu_init_vcpu(cs);
-
-    cpu_reset(cs);
-
+    // init address space
+    cpu_address_space_init(
+        cs,
+        0,
+        "lthl",
+        get_system_memory()
+    );
+    
+    /*
+     * Initialize accelerator-specific CPU state,
+     * GDB registration, CPU list, and migration state.
+     */
+    if (!cpu_common_realize(cs, errp)) {
+        return;
+    }
+ 
+    /*
+     * Complete generic device realization.
+     */
     lcc->parent_realize(dev, errp);
-}
 
+    if (*errp) {
+        return;
+    }
+
+    qemu_init_vcpu(cs);
+}
 
 static TCGTBCPUState lthl_get_tb_cpu_state(
     CPUState *cs
@@ -109,6 +133,15 @@ static int lthl_cpu_mmu_index(
     return 0;
 }
 
+static bool lthl_cpu_exec_interrupt(
+    CPUState *cs,
+    int interrupt_request
+)
+{
+    return false;
+}
+
+
 static const TCGCPUOps lthl_tcg_ops = {
     .initialize = lthl_translate_init,
     .translate_code = lthl_translate_code,
@@ -119,6 +152,9 @@ static const TCGCPUOps lthl_tcg_ops = {
 
     .mmu_index = lthl_cpu_mmu_index,
     .tlb_fill = lthl_cpu_tlb_fill,
+    .cpu_exec_interrupt = lthl_cpu_exec_interrupt,
+    .cpu_exec_reset = cpu_reset,
+    .pointer_wrap = cpu_pointer_wrap_uint32,
 };
 
 static void lthl_cpu_set_pc(CPUState *cs, vaddr value)
@@ -143,12 +179,34 @@ static void lthl_cpu_reset_hold(Object *obj, ResetType type)
     LTHLCPUClass *lcc = LTHL_CPU_GET_CLASS(obj);
     CPULTHLState *env = &cpu->env;
 
+    uint8_t reset_vector[4];
+    MemTxResult result;
+
     if (lcc->parent_phases.hold) {
         lcc->parent_phases.hold(obj, type);
     }
 
+    /*
+     * Reset all architectural registers and flags.
+     */
     memset(env->regs, 0, sizeof(env->regs));
     env->flags = 0;
+
+    /*
+     * Read the reset vector from the final
+     * four bytes of physical memory.
+     */
+    result = address_space_read(
+        &address_space_memory,
+        0xFFFFFFFCULL,
+        MEMTXATTRS_UNSPECIFIED,
+        reset_vector,
+        sizeof(reset_vector)
+    );
+
+    if (result == MEMTX_OK) {
+        env->regs[LTHL_REG_PC] = ldl_le_p(reset_vector);
+    }
 }
 
 static void lthl_cpu_dump_state(
@@ -161,17 +219,20 @@ static void lthl_cpu_dump_state(
     CPULTHLState *env = &cpu->env;
 
     for (int i = 0; i < LTHL_REG_COUNT; i++) {
-        fprintf(f, "r%-2d: %08x  ",
-                i, lthl_get_reg(env, i));
+        qemu_fprintf(
+            f,
+            "r%-2d: %08x ",
+            i,
+            lthl_get_reg(env, i)
+        );
 
         if ((i + 1) % 4 == 0) {
-            fprintf(f, "\n");
+            qemu_fprintf(f, "\n");
         }
     }
 
-    fprintf(f, "FLAGS: %08x\n", env->flags);
+    qemu_fprintf(f, "FLAGS: %08x\n", env->flags);
 }
-
 static void lthl_cpu_initfn(Object *obj)
 {
     LTHLCPU *cpu = LTHL_CPU(obj);
@@ -232,4 +293,4 @@ static void lthl_cpu_register_types(void)
 
 type_init(lthl_cpu_register_types)
 
-
+    

@@ -8,6 +8,13 @@
 
 #include "exec/translator.h"
 #include "exec/translation-block.h"
+
+#include "helper.h"
+
+#define HELPER_H "helper-defs.h"
+#include "exec/helper-info.c.inc"
+#undef HELPER_H
+ 
 #include "tcg/tcg-op.h"
 #include "tcg/tcg.h"
 
@@ -170,13 +177,11 @@ static void lthl_tr_translate_insn(
 
     default:
         /*
-         * Unsupported instruction.
-         *
-         * Stop translation rather than treating
-         * an unknown instruction as a NOP.
+         * Preserve the address of the
+         * unsupported instruction.
          */
-        db->is_jmp = DISAS_NORETURN;
-        return;
+        goto illegal_instruction;
+        break;
     }
 
     /*
@@ -188,6 +193,20 @@ static void lthl_tr_translate_insn(
     if (db->is_jmp == DISAS_NEXT) {
         db->is_jmp = DISAS_TOO_MANY;
     }
+    return;
+ illegal_instruction:
+    tcg_gen_movi_i32(
+        cpu_regs[LTHL_REG_PC],
+        pc
+        );
+    
+    /*
+     * Generate a runtime helper call.
+     */
+    gen_helper_lthl_illegal_instruction(tcg_env);
+    
+    db->is_jmp = DISAS_NORETURN;
+    
 }
 
 /*
@@ -211,11 +230,6 @@ static void lthl_tr_tb_stop(
         tcg_gen_exit_tb(NULL, 0);
         break;
     case DISAS_NORETURN:
-        /*
-         * Placeholder: illegal-instruction handling
-         * will be implemented separately.
-         */
-        tcg_gen_exit_tb(NULL, 0);
         break;
 
     default:
