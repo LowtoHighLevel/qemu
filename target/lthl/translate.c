@@ -243,6 +243,85 @@ static void lthl_translate_add(
     lthl_tcg_set_reg(outreg, result);
 }
 
+static void lthl_translate_logic(
+    unsigned areg,
+    unsigned breg,
+    unsigned outreg,
+    unsigned aluop
+)
+{
+    TCGv_i32 a = lthl_tcg_get_reg(areg);
+    TCGv_i32 b = lthl_tcg_get_reg(breg);
+
+    TCGv_i32 result = tcg_temp_new_i32();
+    TCGv_i32 zero = tcg_temp_new_i32();
+    TCGv_i32 negative = tcg_temp_new_i32();
+    TCGv_i32 flags = tcg_temp_new_i32();
+
+    /*
+     * Perform the selected logical operation.
+     */
+    switch (aluop) {
+    case 0b001:
+        tcg_gen_and_i32(result, a, b);
+        break;
+
+    case 0b010:
+        tcg_gen_or_i32(result, a, b);
+        break;
+
+    case 0b011:
+        tcg_gen_xor_i32(result, a, b);
+        break;
+
+    default:
+        g_assert_not_reached();
+    }
+
+    /*
+     * Zero flag: result == 0.
+     */
+    tcg_gen_setcondi_i32(
+        TCG_COND_EQ,
+        zero,
+        result,
+        0
+    );
+
+    /*
+     * Negative flag: result bit 31.
+     */
+    tcg_gen_shri_i32(negative, result, 31);
+
+    /*
+     * Construct flags.
+     *
+     * Carry = 0
+     * Zero = bit 1
+     * Overflow = 0 (provisional)
+     * Negative = bit 3
+     */
+    tcg_gen_shli_i32(zero, zero, 1);
+    tcg_gen_shli_i32(negative, negative, 3);
+
+    tcg_gen_or_i32(flags, zero, negative);
+
+    /*
+     * Update architectural flags.
+     */
+    tcg_gen_st_i32(
+        flags,
+        tcg_env,
+        offsetof(CPULTHLState, flags)
+    );
+
+    /*
+     * Write result to destination register.
+     */
+    lthl_tcg_set_reg(outreg, result);
+}
+
+
 /*
  * R-Type
  * Encoding:
@@ -290,6 +369,16 @@ static bool lthl_translate_rtype(
             );
         break;
 
+    case 0b001:
+    case 0b010:
+    case 0b011:
+        lthl_translate_logic(
+            areg,
+            breg,
+            outreg,
+            aluop
+            );
+        break;
     default:
         return false;
     }
