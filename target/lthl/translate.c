@@ -3,7 +3,7 @@
  */
 
 #include "qemu/osdep.h"
-
+#include "qemu/log.h"
 #include "cpu.h"
 
 #include "exec/translator.h"
@@ -33,10 +33,12 @@ static TCGv_i32 cpu_regs[LTHL_REG_COUNT];
  */
 typedef struct DisasContext {
     DisasContextBase base;
+
+    int mmu_idx;
 } DisasContext;
 
 /*
- * Initialize TCG register mappings.
+ * Initialize TCB register mappings.
  */
 void lthl_translate_init(void)
 {
@@ -95,7 +97,13 @@ static void lthl_tr_init_disas_context(
     CPUState *cs
 )
 {
+    DisasContext *ctx = container_of(
+        db,
+        DisasContext,
+        base
+        );
     /* No additional translation state yet. */
+    ctx->mmu_idx = db->tb->flags & 1;
 }
 
 /*
@@ -641,10 +649,17 @@ static void lthl_translate_imm(
 }
 
 static bool lthl_translate_memory(
+    DisasContextBase *db,
     uint32_t insn,
     bool is_write
 )
 {
+
+    DisasContext *ctx = container_of(
+        db,
+        DisasContext,
+        base
+        );
     unsigned mode = (insn >> 24) & 3;
     unsigned addr_reg = (insn >> 16) & 0xff;
 
@@ -706,7 +721,7 @@ static bool lthl_translate_memory(
         tcg_gen_qemu_st_i32(
             data,
             addr,
-            0,
+            ctx->mmu_idx,
             memop
         );
     } else {
@@ -719,7 +734,7 @@ static bool lthl_translate_memory(
         tcg_gen_qemu_ld_i32(
             loaded,
             addr,
-            0,
+            ctx->mmu_idx,
             memop
             );
 
@@ -899,6 +914,157 @@ static void lthl_translate_mtsr_flags(
         offsetof(CPULTHLState, flags)
     );
 }
+
+static bool lthl_translate_enteru(
+    DisasContextBase *db,
+    unsigned reg
+)
+{
+    /*
+     * Validate register index at translation time.
+     */
+    if (reg >= LTHL_REG_COUNT) {
+        return false;
+    }
+
+    /*
+     * Read target register.
+     */
+    TCGv_i32 target = lthl_tcg_get_reg(reg);
+
+    /*
+     * Runtime privilege check.
+     */
+    gen_helper_lthl_require_supervisor(tcg_env);
+
+    /*
+     * Runtime alignment check.
+     */
+    gen_helper_lthl_check_enteru_target(
+        tcg_env,
+        target
+    );
+
+    /*
+     * Enter user mode.
+     */
+    tcg_gen_st_i32(
+        tcg_constant_i32(LTHL_MODE_USER),
+        tcg_env,
+        offsetof(CPULTHLState, mode)
+    );
+
+    /*
+     * Jump to target.
+     */
+    tcg_gen_mov_i32(
+        cpu_regs[LTHL_REG_PC],
+        target
+    );
+
+    /*
+     * End translation block.
+     */
+    db->is_jmp = DISAS_LTHL_PC_WRITE;
+
+    return true;
+}
+
+static bool lthl_translate_int(
+    DisasContextBase *db,
+    uint32_t insn
+)
+{
+    unsigned vector = insn & 0xff;
+
+    /*
+     * Reserved bits must be zero.
+     */
+    if ((insn & 0x00ffff00u) != 0) {
+        return false;
+    }
+
+    /*
+     * Software interrupts return to the
+     * instruction following INT.
+     */
+    uint32_t return_pc = (uint32_t)db->pc_next;
+
+    gen_helper_lthl_int(
+        tcg_env,
+        tcg_constant_i32(vector),
+        tcg_constant_i32(return_pc)
+    );
+
+    /*
+     * The helper updates r31.
+     *
+     * Exit this translation block without
+     * overwriting the new PC.
+     */
+    db->is_jmp = DISAS_LTHL_PC_WRITE;
+
+    return true;
+}
+
+/*
+ * EXT_INTERRUPT: IRET
+ *
+ * Encoding:
+ *
+ * 110 00101 000000000000000000000000
+ */
+static bool lthl_translate_iret(
+    DisasContextBase *db,
+    uint32_t insn
+)
+{
+    /*
+     * All payload bits are reserved.
+     */
+    if ((insn & 0x00ffffffu) != 0) {
+        return false;
+    }
+
+    gen_helper_lthl_iret(tcg_env);
+
+    /*
+     * IRET updates r31 directly.
+     *
+     * Exit the translation block without
+     * overwriting the restored PC.
+     */
+    db->is_jmp = DISAS_LTHL_PC_WRITE;
+
+    return true;
+}
+
+/*
+ * EXT_MMU: TLBFLUSH
+ *
+ * Encoding:
+ * 110 00110 000000000000000000000000
+ */
+static bool lthl_translate_tlbflush(
+    DisasContextBase *db,
+    uint32_t insn
+)
+{
+    /*
+     * All payload bits are reserved.
+     */
+    if ((insn & 0x00ffffffu) != 0) {
+        return false;
+    }
+
+    /*
+     * Flush the processor's TLB.
+     */
+    gen_helper_lthl_tlbflush(tcg_env);
+
+    return true;
+}
+
 /*
  * EXT1
  *
@@ -911,6 +1077,7 @@ static void lthl_translate_mtsr_flags(
  * payload: 24 bits
  */
 static bool lthl_translate_ext1(
+    DisasContextBase *db,
     uint32_t insn
 )
 {
@@ -922,15 +1089,16 @@ static bool lthl_translate_ext1(
 
     TCGv_i32 value;
 
-    /*
-     * Validate general-purpose register.
-     */
-    if (reg >= LTHL_REG_COUNT) {
-        return false;
-    }
 
     switch (cmd) {
     case LTHL_EXT_GET_SUPPORTED:
+        /*
+         * Validate general-purpose register.
+         */
+        if (reg >= LTHL_REG_COUNT) {
+            return false;
+        }
+
         /*
          * GET_SUPPORTED
          *
@@ -940,12 +1108,19 @@ static bool lthl_translate_ext1(
          */
         lthl_tcg_set_reg(
             reg,
-            tcg_constant_i32(LTHL_EXTENSION_STATUS)
+            tcg_constant_i32(LTHL_SUPPORTED_EXTENSIONS)
         );
 
         return true;
 
     case LTHL_EXT_MFSR:
+        /*
+         * Validate general-purpose register.
+         */
+        if (reg >= LTHL_REG_COUNT) {
+            return false;
+        }
+
         /*
          * MFSR
          *
@@ -984,10 +1159,144 @@ static bool lthl_translate_ext1(
             lthl_tcg_set_reg(
                 reg,
                 tcg_constant_i32(2)
-            );
+                );
 
             return true;
+        case LTHL_SR_MODE:
+            /*
+             * EXT_PRIV mode
+             */
+            value = tcg_temp_new_i32();
+ 
+            tcg_gen_ld_i32(
+                value,
+                tcg_env,
+                offsetof(CPULTHLState, mode)
+                );
+ 
+            lthl_tcg_set_reg(reg, value);
+ 
+            return true;
+        case LTHL_SR_ISP:
+            gen_helper_lthl_require_supervisor(tcg_env);
 
+            value = tcg_temp_new_i32();
+
+            tcg_gen_ld_i32(
+                value,
+                tcg_env,
+                offsetof(CPULTHLState, isp)
+                );
+
+            lthl_tcg_set_reg(reg, value);
+            return true;
+        case LTHL_SR_IVT:
+            gen_helper_lthl_require_supervisor(tcg_env);
+
+            value = tcg_temp_new_i32();
+
+            tcg_gen_ld_i32(
+                value,
+                tcg_env,
+                offsetof(CPULTHLState, ivt)
+                );
+
+            lthl_tcg_set_reg(reg, value);
+            return true;
+        case LTHL_SR_EPC:
+            gen_helper_lthl_require_supervisor(tcg_env);
+
+            value = tcg_temp_new_i32();
+
+            tcg_gen_ld_i32(
+                value,
+                tcg_env,
+                offsetof(CPULTHLState, epc)
+                );
+
+            lthl_tcg_set_reg(reg, value);
+            return true;
+        case LTHL_SR_EFLAGS:
+            gen_helper_lthl_require_supervisor(tcg_env);
+
+            value = tcg_temp_new_i32();
+
+            tcg_gen_ld_i32(
+                value,
+                tcg_env,
+                offsetof(CPULTHLState, eflags)
+                );
+
+            lthl_tcg_set_reg(reg, value);
+            return true;
+        case LTHL_SR_CAUSE:
+            gen_helper_lthl_require_supervisor(tcg_env);
+
+            value = tcg_temp_new_i32();
+
+            tcg_gen_ld_i32(
+                value,
+                tcg_env,
+                offsetof(CPULTHLState, cause)
+                );
+
+            lthl_tcg_set_reg(reg, value);
+            return true;
+        case LTHL_SR_MMU_CTRL:
+            gen_helper_lthl_require_supervisor(tcg_env);
+
+            value = tcg_temp_new_i32();
+
+            tcg_gen_ld_i32(
+                value,
+                tcg_env,
+                offsetof(CPULTHLState, mmu_ctrl)
+                );
+
+            lthl_tcg_set_reg(reg, value);
+            return true;
+
+        case LTHL_SR_MMU_ROOT:
+            gen_helper_lthl_require_supervisor(tcg_env);
+
+            value = tcg_temp_new_i32();
+
+            tcg_gen_ld_i32(
+                value,
+                tcg_env,
+                offsetof(CPULTHLState, mmu_root)
+                );
+
+            lthl_tcg_set_reg(reg, value);
+            return true;
+
+        case LTHL_SR_MMU_FAULT_ADDR:
+            gen_helper_lthl_require_supervisor(tcg_env);
+
+            value = tcg_temp_new_i32();
+
+            tcg_gen_ld_i32(
+                value,
+                tcg_env,
+                offsetof(CPULTHLState, mmu_fault_addr)
+                );
+
+            lthl_tcg_set_reg(reg, value);
+            return true;
+
+        case LTHL_SR_MMU_FAULT_INFO:
+            gen_helper_lthl_require_supervisor(tcg_env);
+
+            value = tcg_temp_new_i32();
+
+            tcg_gen_ld_i32(
+                value,
+                tcg_env,
+                offsetof(CPULTHLState, mmu_fault_info)
+                );
+
+            lthl_tcg_set_reg(reg, value);
+            return true;
         default:
             return false;
         }
@@ -998,12 +1307,21 @@ static bool lthl_translate_ext1(
          *
          * 110 00010 SRID(8) 00000000 INREG(8)
          */
+        /*
+         * Validate general-purpose register.
+         */
+        if (reg >= LTHL_REG_COUNT) {
+            return false;
+        }
+
         if (reserved != 0) {
             return false;
         }
 
         switch (srid) {
         case LTHL_SR_FLAGS:
+            gen_helper_lthl_require_supervisor(tcg_env);
+
             /*
              * Store the source register into FLAGS.
              *
@@ -1017,21 +1335,108 @@ static bool lthl_translate_ext1(
              * Runtime validation is added below.
              */
             break;
+        case LTHL_SR_ISP:
+            gen_helper_lthl_require_supervisor(tcg_env);
 
+            value = lthl_tcg_get_reg(reg);
+
+            tcg_gen_st_i32(
+                value,
+                tcg_env,
+                offsetof(CPULTHLState, isp)
+                );
+
+            tcg_gen_st8_i32(
+                tcg_constant_i32(1),
+                tcg_env,
+                offsetof(CPULTHLState, isp_configured)
+                );
+            return true;
+        case LTHL_SR_IVT:
+            gen_helper_lthl_require_supervisor(tcg_env);
+
+            value = lthl_tcg_get_reg(reg);
+
+            tcg_gen_st_i32(
+                value,
+                tcg_env,
+                offsetof(CPULTHLState, ivt)
+                );
+
+            tcg_gen_st8_i32(
+                tcg_constant_i32(1),
+                tcg_env,
+                offsetof(CPULTHLState, ivt_configured)
+                );
+
+            return true;
+        case LTHL_SR_EPC:
+            /*
+             * MTSR EPC, rN
+             *
+             * Updates the active interrupt frame's
+             * saved return PC.
+             */
+            gen_helper_lthl_require_supervisor(tcg_env);
+
+            value = lthl_tcg_get_reg(reg);
+
+            gen_helper_lthl_write_epc(
+                tcg_env,
+                value
+                );
+
+            return true;
+        case LTHL_SR_MMU_CTRL:
+        case LTHL_SR_MMU_ROOT:
+            gen_helper_lthl_require_supervisor(tcg_env);
+
+            value = lthl_tcg_get_reg(reg);
+
+            gen_helper_lthl_mmu_write(
+                tcg_env,
+                tcg_constant_i32(srid),
+                value
+                );
+
+            return true;
         default:
             /*
              * ARCHID and EXTENSIONS are read-only.
              */
             return false;
         }
-
         return false;
+    case LTHL_EXT_ENTERU:
+        /*
+         * ENTERU
+         *
+         * 110 00011 00000000 00000000 ADDRREG(8)
+         */
 
+        /*
+         * Validate general-purpose register.
+         */
+        if (reg >= LTHL_REG_COUNT) {
+            return false;
+        }
+
+        if ((insn & 0x00FFFF00u) != 0) {
+            fprintf(stderr, "ENTERU: invalid reserved bits\n");
+            return false;
+        }
+
+        return lthl_translate_enteru(db, reg);
+    case LTHL_EXT_INT:
+        return lthl_translate_int(db, insn);
+    case LTHL_EXT_IRET:
+        return lthl_translate_iret(db, insn);
+    case LTHL_EXT_TLBFLUSH:
+        return lthl_translate_tlbflush(db, insn);
     default:
         return false;
     }
 }
-
 
 
 /*
@@ -1068,13 +1473,13 @@ static void lthl_tr_translate_insn(
         lthl_translate_imm(db, insn);
         break;
     case 0b010:
-        if (!lthl_translate_memory(insn, false)) {
+        if (!lthl_translate_memory(db, insn, false)) {
             goto illegal_instruction;
         }
         break;
 
     case 0b011:
-        if (!lthl_translate_memory(insn, true)) {
+        if (!lthl_translate_memory(db, insn, true)) {
             goto illegal_instruction;
         }
         break;
@@ -1090,7 +1495,7 @@ static void lthl_tr_translate_insn(
         }
         break;
     case 0b110:
-        if (!lthl_translate_ext1(insn)) {
+        if (!lthl_translate_ext1(db, insn)) {
             goto illegal_instruction;
         }
         break;
