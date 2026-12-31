@@ -13,11 +13,12 @@ echo "=== Configuring LTHLv2 QEMU ==="
 ./configure \
     --target-list=lthl-softmmu \
     --enable-debug \
-    --disable-werror
+    --disable-werror \
+    --enable-slirp
 
 echo "=== Building LTHLv2 QEMU ==="
 
-ninja -C "$BUILD_DIR" qemu-system-lthl
+ninja -C "$BUILD_DIR" qemu-system-lthl qemu-img
 
 echo
 echo "=== Build complete ==="

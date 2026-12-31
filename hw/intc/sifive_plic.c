@@ -27,7 +27,10 @@
 #include "hw/pci/msi.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/intc/sifive_plic.h"
+#if defined(TARGET_RISCV)
 #include "target/riscv/cpu.h"
+#endif
+
 #include "migration/vmstate.h"
 #include "hw/core/irq.h"
 #include "system/kvm.h"
@@ -363,7 +366,7 @@ static void sifive_plic_irq_request(void *opaque, int irq, int level)
 static void sifive_plic_realize(DeviceState *dev, Error **errp)
 {
     SiFivePLICState *s = SIFIVE_PLIC(dev);
-    int i;
+    //int i;
 
     memory_region_init_io(&s->mmio, OBJECT(dev), &sifive_plic_ops, s,
                           TYPE_SIFIVE_PLIC, s->aperture_size);
@@ -398,14 +401,18 @@ static void sifive_plic_realize(DeviceState *dev, Error **errp)
      * lost a interrupt in the case a PLIC is attached. The SEIP bit must be
      * hardware controlled when a PLIC is attached.
      */
-    for (i = 0; i < s->num_harts; i++) {
+#if defined(TARGET_RISCV)
+    
+    for (int i = 0; i < s->num_harts; i++) {
         RISCVCPU *cpu = RISCV_CPU(qemu_get_cpu(s->hartid_base + i));
+
         if (riscv_cpu_claim_interrupts(cpu, MIP_SEIP) < 0) {
             error_setg(errp, "SEIP already claimed");
             return;
         }
     }
-
+#endif
+    
     msi_nonbroken = true;
 }
 
@@ -470,6 +477,7 @@ static void sifive_plic_register_types(void)
 
 type_init(sifive_plic_register_types)
 
+    #if defined(TARGET_RISCV)
 /*
  * Create PLIC device.
  */
@@ -520,3 +528,5 @@ DeviceState *sifive_plic_create(MemoryRegion *container,
 
     return dev;
 }
+
+#endif

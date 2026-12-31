@@ -2,3 +2,6 @@ config LTHL_MACHINE
     bool
     select LTHL
     select SERIAL_MM
+    select PCI_EXPRESS_GENERIC_BRIDGE
+    select PCI_DEVICES
+    select SIFIVE_PLIC
